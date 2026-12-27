@@ -1,0 +1,427 @@
+name: Build StudyLock APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/study/lock app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.0' }
+          android {
+              namespace 'com.study.lock'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.study.lock'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+            <application android:label="StudyLock" android:theme="@android:style/Theme.Material.Light">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BlockService" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter>
+                  <action android:name="android.accessibilityservice.AccessibilityService"/>
+                </intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/block"/>
+              </service>
+              <service android:name=".MediaAccess" android:exported="true"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter>
+                  <action android:name="android.service.notification.NotificationListenerService"/>
+                </intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/block.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="300"/>
+          EOF
+
+          cat > app/src/main/java/com/study/lock/MediaAccess.java <<'EOF'
+          package com.study.lock;
+
+          public class MediaAccess extends android.service.notification.NotificationListenerService {
+          }
+          EOF
+
+          cat > app/src/main/java/com/study/lock/MainActivity.java <<'EOF'
+          package com.study.lock;
+
+          import android.app.Activity;
+          import android.app.TimePickerDialog;
+          import android.app.AlertDialog;
+          import android.widget.NumberPicker;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.util.Calendar;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              private static final long WEEK = 7L * 24 * 60 * 60 * 1000;
+              private SharedPreferences prefs;
+              private Button startButton, hoursButton, lockButton;
+              private TextView status;
+              private int start = -1;
+              private int hours = 1;
+
+              static boolean isStudyTime(SharedPreferences p) {
+                  int start = p.getInt("start", -1);
+                  if (start < 0) return false;
+                  Calendar c = Calendar.getInstance();
+                  int now = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
+                  return (now - start + 1440) % 1440 < p.getInt("hours", 1) * 60;
+              }
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("study", MODE_PRIVATE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 48, 48, 48);
+
+                  status = new TextView(this);
+                  status.setTextSize(18);
+                  box.addView(status);
+
+                  startButton = add(box, "");
+                  startButton.setOnClickListener(v -> pickStart());
+                  hoursButton = add(box, "");
+                  hoursButton.setOnClickListener(v -> pickHours());
+                  lockButton = add(box, "1 week ke liye lock karo");
+                  lockButton.setOnClickListener(v -> confirm());
+                  add(box, "Accessibility ON karo").setOnClickListener(v ->
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  add(box, "Notification access ON karo").setOnClickListener(v ->
+                      startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+                  setContentView(box);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  start = prefs.getInt("start", -1);
+                  hours = prefs.getInt("hours", 1);
+                  refresh();
+              }
+
+              private Button add(LinearLayout box, String text) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  box.addView(b);
+                  return b;
+              }
+
+              private long left() {
+                  return prefs.getLong("lockedAt", 0) + WEEK - System.currentTimeMillis();
+              }
+
+              private boolean locked() {
+                  return left() > 0 || isStudyTime(prefs);
+              }
+
+              private void pickStart() {
+                  int old = Math.max(start, 0);
+                  new TimePickerDialog(this, (view, h, m) -> {
+                      start = h * 60 + m;
+                      refresh();
+                  }, old / 60, old % 60, false).show();
+              }
+
+              private void pickHours() {
+                  NumberPicker picker = new NumberPicker(this);
+                  picker.setMinValue(1);
+                  picker.setMaxValue(12);
+                  picker.setValue(hours);
+                  new AlertDialog.Builder(this).setTitle("Roz kitne ghante?").setView(picker)
+                      .setPositiveButton("OK", (d, w) -> {
+                          hours = picker.getValue();
+                          refresh();
+                      }).show();
+              }
+
+              private void confirm() {
+                  if (start < 0) {
+                      Toast.makeText(this, "Pehle start time chuno", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  new AlertDialog.Builder(this).setTitle("Pakka?")
+                      .setMessage("Roz " + time() + " se " + hours + " ghante. 7 din tak badal nahi sakte.")
+                      .setNegativeButton("Nahi", null)
+                      .setPositiveButton("Lock karo", (d, w) -> {
+                          prefs.edit().putInt("start", start).putInt("hours", hours)
+                              .putLong("lockedAt", System.currentTimeMillis()).apply();
+                          refresh();
+                      }).show();
+              }
+
+              private String time() {
+                  return start < 0 ? "set nahi" : String.format(Locale.US, "%02d:%02d", start / 60, start % 60);
+              }
+
+              private void refresh() {
+                  startButton.setText("Start time: " + time());
+                  hoursButton.setText("Roz study: " + hours + " ghante");
+                  boolean locked = locked();
+                  startButton.setEnabled(!locked);
+                  hoursButton.setEnabled(!locked);
+                  lockButton.setEnabled(!locked);
+                  String text = isStudyTime(prefs) ? "Study mode ON hai." : "Study mode abhi OFF hai.";
+                  if (left() > 0) {
+                      long h = (left() + 3599999) / 3600000;
+                      text += " Setting " + h / 24 + " din " + h % 24 + " ghante baad badlegi.";
+                  }
+                  status.setText(text);
+              }
+          }
+
+          EOF
+
+          cat > app/src/main/java/com/study/lock/BlockService.java <<'EOF'
+          package com.study.lock;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.content.pm.ResolveInfo;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract;
+          import android.provider.Telephony;
+          import android.telecom.TelecomManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.view.inputmethod.InputMethodInfo;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.Toast;
+          import java.util.HashSet;
+          import java.util.Set;
+          import java.util.regex.Pattern;
+
+          public class BlockService extends AccessibilityService {
+              private static final String YOUTUBE = "com.google.android.youtube";
+              private static final String BRAVE = "com.brave.browser";
+              private static final Pattern CLASS_WORD = Pattern.compile(
+                  "(^|[^a-z])class(es)?($|[^a-z])|क्लास|कक्षा", Pattern.CASE_INSENSITIVE);
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private long wrongSince = 0;
+              private long lastBlock = 0;
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      check();
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override
+              protected void onServiceConnected() {
+                  handler.removeCallbacks(tick);
+                  handler.post(tick);
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  check();
+              }
+
+              @Override
+              public void onInterrupt() {
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacks(tick);
+                  super.onDestroy();
+              }
+
+              private void check() {
+                  if (!MainActivity.isStudyTime(getSharedPreferences("study", MODE_PRIVATE))) {
+                      wrongSince = 0;
+                      return;
+                  }
+                  checkVideo();
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || root.getPackageName() == null) return;
+                  String app = root.getPackageName().toString();
+                  if (app.equals(YOUTUBE)) {
+                      if (isShorts(root)) block("Shorts band hai");
+                  } else if (app.equals(BRAVE)) {
+                      checkBrave(root);
+                  } else if (!allowed().contains(app)) {
+                      block("Study time hai, ye app band hai");
+                  }
+              }
+
+              private boolean isShorts(AccessibilityNodeInfo root) {
+                  String[] ids = {"reel_recycler", "reel_player_page_container"};
+                  for (String id : ids) {
+                      for (AccessibilityNodeInfo n : root.findAccessibilityNodeInfosByViewId(YOUTUBE + ":id/" + id)) {
+                          if (n.isVisibleToUser()) return true;
+                      }
+                  }
+                  return false;
+              }
+
+          private void checkBrave(AccessibilityNodeInfo root) {
+              for (AccessibilityNodeInfo n : root.findAccessibilityNodeInfosByViewId(BRAVE + ":id/url_bar")) {
+                  if (n.isFocused() || !n.isVisibleToUser() || n.getText() == null) continue;
+                  String url = n.getText().toString().trim().toLowerCase(java.util.Locale.US)
+                      .replaceFirst("^https?://", "");
+                  if (url.contains(" ") || !url.contains(".")) continue;
+                  String host = url.split("[/?#]", 2)[0];
+                  boolean youtube = host.equals("youtube.com") || host.equals("m.youtube.com")
+                      || host.equals("www.youtube.com") || host.equals("youtu.be");
+                  if (!youtube || url.contains("/shorts")) openYoutube();
+              }
+          }
+
+          private void openYoutube() {
+              long now = SystemClock.elapsedRealtime();
+              if (now - lastBlock < 3000) return;
+              lastBlock = now;
+              startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://m.youtube.com"))
+                  .setPackage(BRAVE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+              Toast.makeText(this, "Brave mein sirf YouTube class chalegi", Toast.LENGTH_SHORT).show();
+          }
+
+              private void checkVideo() {
+                  MediaSessionManager manager = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+                  try {
+                      for (MediaController c : manager.getActiveSessions(new ComponentName(this, MediaAccess.class))) {
+                          if (!c.getPackageName().equals(YOUTUBE) && !c.getPackageName().equals(BRAVE)) continue;
+                          PlaybackState s = c.getPlaybackState();
+                          if (s == null || s.getState() != PlaybackState.STATE_PLAYING) continue;
+                          MediaMetadata m = c.getMetadata();
+                          String title = m == null ? null : m.getString(MediaMetadata.METADATA_KEY_TITLE);
+                          if (title != null && CLASS_WORD.matcher(title).find()) {
+                              wrongSince = 0;
+                              return;
+                          }
+                          long now = SystemClock.elapsedRealtime();
+                          if (wrongSince == 0) wrongSince = now;
+                          if (now - wrongSince > 5000) {
+                              c.getTransportControls().pause();
+                              block("Sirf class wali video chalegi");
+                              wrongSince = 0;
+                          }
+                          return;
+                      }
+                      wrongSince = 0;
+                  } catch (SecurityException e) {
+                      AccessibilityNodeInfo root = getRootInActiveWindow();
+                      String open = root == null ? "" : String.valueOf(root.getPackageName());
+                      if (open.equals(YOUTUBE) || open.equals(BRAVE)) {
+                          block("Pehle StudyLock mein Notification access ON karo");
+                      }
+                  }
+              }
+
+              private Set<String> allowed() {
+                  Set<String> ok = new HashSet<>();
+                  ok.add(getPackageName());
+                  ok.add("com.whatsapp");
+                  ok.add("com.whatsapp.w4b");
+                  ok.add("android");
+                  ok.add("com.android.systemui");
+                  ok.add("com.android.settings");
+                  ok.add("com.android.permissioncontroller");
+                  ok.add("com.google.android.permissioncontroller");
+                  ok.add("com.android.phone");
+                  ok.add("com.android.server.telecom");
+                  ok.add("com.android.incallui");
+                  ok.add("com.samsung.android.incallui");
+                  ok.add("com.android.emergency");
+
+                  TelecomManager phone = (TelecomManager) getSystemService(TELECOM_SERVICE);
+                  String dialer = phone.getDefaultDialerPackage();
+                  if (dialer != null) ok.add(dialer);
+                  String sms = Telephony.Sms.getDefaultSmsPackage(this);
+                  if (sms != null) ok.add(sms);
+
+                  addHandler(ok, new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME));
+                  addHandler(ok, new Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")));
+                  addHandler(ok, new Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI));
+                  addHandler(ok, new Intent(AlarmClock.ACTION_SHOW_ALARMS));
+
+                  InputMethodManager keyboards = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                  for (InputMethodInfo k : keyboards.getEnabledInputMethodList()) ok.add(k.getPackageName());
+                  return ok;
+              }
+
+              private void addHandler(Set<String> ok, Intent intent) {
+                  ResolveInfo r = getPackageManager().resolveActivity(intent, 0);
+                  if (r != null) ok.add(r.activityInfo.packageName);
+              }
+
+              private void block(String message) {
+                  long now = SystemClock.elapsedRealtime();
+                  if (now - lastBlock < 1500) return;
+                  lastBlock = now;
+                  performGlobalAction(GLOBAL_ACTION_HOME);
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+              }
+          }
+          EOF
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk StudyLock.apk
+          gh release create "v${{ github.run_number }}" StudyLock.apk --title "StudyLock ${{ github.run_number }}" --notes "StudyLock APK"
